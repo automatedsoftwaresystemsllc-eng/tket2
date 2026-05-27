@@ -26,6 +26,10 @@
 //! and starts resolving the function loaded by the `LoadFunction` node,
 //! which is done in
 //! `apply_modifier_chain_to_loaded_fn`.
+//! After resolution, original function nodes that have been replaced by solved
+//! modified versions may be removed if they are no longer needed and the pass
+//! scope allows removing them. Nodes whose interface must be preserved by the
+//! scope are kept.
 //!
 //! While resolving modifiers, we hold the original hugr `h` and the node to be modified `n`,
 //! and a builder `new_dfg` to construct the new graph.
@@ -101,7 +105,7 @@
 //!   but this could result in an unexpected error.
 use itertools::{Either, Itertools};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     iter, mem,
 };
 
@@ -113,6 +117,7 @@ pub mod tket_op_modify;
 
 use super::{CombinedModifier, ModifierFlags};
 use crate::passes::utils::unpack_container::TypeUnpacker;
+use crate::passes::{InScope, PassScope};
 use crate::{TketOp, extension::global_phase::GlobalPhase, modifier::Modifier};
 use global_phase_modify::delete_phase;
 
@@ -124,7 +129,6 @@ use hugr::{
     hugr::hugrmut::HugrMut,
     ops::{CFG, Const, OpType},
     std_extensions::collections::array::array_type,
-    type_row,
     types::{EdgeKind, FuncTypeBase, Signature, Type},
 };
 
@@ -314,8 +318,10 @@ pub struct ModifierResolver<N = Node> {
     /// The worklist of nodes to be processed.
     /// This is needed to avoid modifying a node that is generated during the process.
     worklist: VecDeque<N>,
-    /// A map of static edges to be added after insertion of subgraph.
-    call_map: HashMap<N, (Node, IncomingPort)>,
+    /// Static edges to be added after insertion of a subgraph.
+    /// Multiple calls can reference the same function node, so each source
+    /// maps to every copied static input that must be reconnected.
+    call_map: HashMap<N, Vec<(Node, IncomingPort)>>,
     // TODO:
     // Should keep track of the collection of modifiers that are applied to the same function.
     // This will prevent the duplicated generation of Controlled-functions.
@@ -323,6 +329,8 @@ pub struct ModifierResolver<N = Node> {
     // ```
     // _modified_functions: HashMap<N, (CombinedModifier, Node)>,
     // ```
+    /// Original functions for which the resolver generated modified replacements.
+    modified_functions: HashSet<N>,
     qubit_finder: TypeUnpacker,
 }
 
@@ -335,6 +343,7 @@ impl<N> ModifierResolver<N> {
             controls: Vec::default(),
             worklist: VecDeque::default(),
             call_map: HashMap::default(),
+            modified_functions: HashSet::default(),
             qubit_finder: TypeUnpacker::for_qubits(),
         }
     }
@@ -451,8 +460,12 @@ impl<N: HugrNode> ModifierResolver<N> {
     fn corresp_map(&mut self) -> &mut HashMap<DirWire<N>, Vec<DirWire>> {
         &mut self.corresp_map
     }
-    fn call_map(&mut self) -> &mut HashMap<N, (Node, IncomingPort)> {
+    fn call_map(&mut self) -> &mut HashMap<N, Vec<(Node, IncomingPort)>> {
         &mut self.call_map
+    }
+
+    fn call_map_insert(&mut self, source: N, target: (Node, IncomingPort)) {
+        self.call_map().entry(source).or_default().push(target);
     }
 
     fn with_worklist<T>(&mut self, worklist: VecDeque<N>, f: impl FnOnce(&mut Self) -> T) -> T {
@@ -505,15 +518,25 @@ impl<N: HugrNode> ModifierResolver<N> {
         old: DirWire<N>,
         new: DirWire,
     ) -> Result<(), ModifierResolverErrors<N>> {
-        self.corresp_map()
-            .insert(old, vec![new])
-            .map_or(Ok(()), |former| {
-                // If the old wire is already registered, raise an error.
+        match self.corresp_map().entry(old) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(vec![new]);
+                Ok(())
+            }
+            // Empty entry means that the old wire has no correspondence, so we can insert the new wire.
+            std::collections::hash_map::Entry::Occupied(mut entry) if entry.get().is_empty() => {
+                entry.insert(vec![new]);
+                Ok(())
+            }
+            // If the old wire is already registered, raise an error.
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let former = entry.get();
                 Err(ModifierResolverErrors::unreachable(format!(
                     "Wire already registered for node {}. Former [{},...], Latter {}.",
                     old.0, former[0], new
                 )))
-            })
+            }
+        }
     }
 
     /// Remember that old wire has no correspondence.
@@ -693,14 +716,13 @@ impl<N: HugrNode> ModifierResolver<N> {
         Ok(())
     }
 
-    /// Takes a signature and modifies it according to the combined modifier.
     /// Modifies a function signature to account for control qubits added by modifiers.
     ///
     /// # Arguments
-    /// * `signature`: The function signature to modify
-    /// * `flatten`: If true, control qubits are represented as individual `Qubit` types.
-    ///   If false, control qubits are packed into arrays (used for function definitions).
-    pub fn modify_signature(&self, signature: &mut Signature, flatten: bool) {
+    /// * `signature` - The function signature to modify
+    /// * `flatten` - If true, control qubits are represented as individual `Qubit` types,
+    ///   if false, control qubits are packed into arrays (used for function definitions).
+    fn modify_signature(&self, signature: &mut Signature, flatten: bool) {
         let FuncTypeBase { input, output } = signature;
 
         if flatten {
@@ -1032,8 +1054,20 @@ impl<N: HugrNode> ModifierResolver<N> {
         }
     }
 
-    /// This modifier expects that the CFG contains only one block.
-    /// If not, it returns an error.
+    /// Returns a row with modifier controls in the layout expected by a CFG edge.
+    fn cfg_control_types(&self, mut row: hugr::types::TypeRow) -> hugr::types::TypeRow {
+        let control_num = self.control_num();
+        if control_num == 0 {
+            return row;
+        }
+
+        let types = row.to_mut();
+        types.reserve(control_num);
+        types.extend(iter::repeat_n(qb_t(), control_num));
+        row
+    }
+
+    /// Modifies a CFG. Dagger is supported for single node CFGs only.
     fn modify_cfg(
         &mut self,
         h: &mut impl HugrMut<Node = N>,
@@ -1041,56 +1075,207 @@ impl<N: HugrNode> ModifierResolver<N> {
         cfg: &CFG,
         new_dfg: &mut impl Container,
     ) -> Result<(), ModifierResolverErrors<N>> {
-        // Check if the CFG contains only one block.
         let children: Vec<N> = h
             .children(cfg_node)
             .filter(|child| h.get_optype(*child).is_dataflow_block())
             .collect();
-        // NOTE: this check prevents breaking modifier application to branching or loops
-        if children.len() != 1 {
+        // NOTE: Up to now we support dagger only on CFG with a single node. We may relax this restriction in the future.
+        if children.len() != 1 && self.modifiers().dagger {
             return Err(ModifierResolverErrors::unresolvable(
                 cfg_node,
-                "CFG with more than one node found.".to_string(),
+                "CFG with more than one node cannot be daggered.".to_string(),
                 cfg.clone().into(),
             ));
         }
-        let old_bb = children[0];
 
-        let mut signature = cfg.signature.clone();
-        self.modify_signature(&mut signature, true);
+        // CFGs always thread controls as carried values after block data.
+        let signature = Signature::new(
+            self.cfg_control_types(cfg.signature.input.clone()),
+            self.cfg_control_types(cfg.signature.output.clone()),
+        );
+        let mut new_cfg = CFGBuilder::new(signature)?;
+        let mut bb_map = HashMap::new();
 
-        let mut new_cfg = CFGBuilder::new(signature.clone())?;
-        let mut new_bb = new_cfg.entry_builder([type_row![]], signature.output.clone())?;
-        self.modify_dfg_body(h, old_bb, &mut new_bb)?;
-
-        let bb_id = new_bb.finish_sub_container()?;
-        new_cfg.branch(&bb_id, 0, &new_cfg.exit_block())?;
-
-        let new_node = self.insert_sub_dfg(new_dfg, new_cfg)?;
-
-        // connect the controls and register the IOs
-        for (i, c) in self.controls().iter_mut().enumerate() {
-            new_dfg
-                .hugr_mut()
-                .connect(c.node(), c.source(), new_node, i);
-            *c = Wire::new(new_node, i);
+        // Rebuild each basic block with modified body and adjusted block IO.
+        for (i, old_bb) in children.iter().copied().enumerate() {
+            let OpType::DataflowBlock(old_block) = h.get_optype(old_bb).clone() else {
+                return Err(ModifierResolverErrors::unreachable(
+                    "Non-basic-block node found while modifying CFG.".to_string(),
+                ));
+            };
+            let input = self.cfg_control_types(old_block.inputs.clone());
+            let other_outputs = self.cfg_control_types(old_block.other_outputs.clone());
+            let mut new_bb = if i == 0 {
+                new_cfg.entry_builder(old_block.sum_rows.clone(), other_outputs)?
+            } else {
+                new_cfg.block_builder(input, old_block.sum_rows.clone(), other_outputs)?
+            };
+            self.modify_dfg_body(h, old_bb, &mut new_bb)?;
+            let new_bb_id = new_bb.finish_sub_container()?;
+            bb_map.insert(old_bb, new_bb_id);
         }
 
-        let offset = self.control_num();
+        // Recreate the original CFG branch graph over the rebuilt blocks.
+        for old_bb in children.iter().copied() {
+            let OpType::DataflowBlock(old_block) = h.get_optype(old_bb) else {
+                return Err(ModifierResolverErrors::unreachable(
+                    "Non-basic-block node found while connecting CFG branches.".to_string(),
+                ));
+            };
+            let new_bb = bb_map.get(&old_bb).ok_or_else(|| {
+                ModifierResolverErrors::unreachable("Missing modified basic block.".to_string())
+            })?;
+            for branch in 0..old_block.sum_rows.len() {
+                let (successor, _) = h
+                    .linked_inputs(old_bb, OutgoingPort::from(branch))
+                    .exactly_one()
+                    .map_err(|_| {
+                        ModifierResolverErrors::unreachable(format!(
+                            "Expected one successor for CFG block branch {branch}."
+                        ))
+                    })?;
+                let new_successor = if let Some(successor) = bb_map.get(&successor) {
+                    *successor
+                } else if matches!(h.get_optype(successor), OpType::ExitBlock(_)) {
+                    new_cfg.exit_block()
+                } else {
+                    return Err(ModifierResolverErrors::unreachable(
+                        "CFG branch successor is neither a basic block nor the exit block."
+                            .to_string(),
+                    ));
+                };
+                new_cfg.branch(new_bb, branch, &new_successor)?;
+            }
+        }
+
+        let new_node = self.insert_sub_dfg(new_dfg, new_cfg)?;
 
         self.wire_node_inout(
             cfg_node,
             new_node,
             (cfg.signature.input.iter(), cfg.signature.output.iter()),
-            (0, 0, offset),
+            (0, 0, 0),
         )?;
-        // self.wire_others(n, cfg.into(), new, new_dfg.hugr().get_optype(new))?;
-        // TODO: handle other ports
+
+        // Expose the controls after the CFG boundary data.
+        let input_offset = cfg.signature.input.len();
+        let output_offset = cfg.signature.output.len();
+        for (i, c) in self.controls().iter_mut().enumerate() {
+            new_dfg
+                .hugr_mut()
+                .connect(c.node(), c.source(), new_node, input_offset + i);
+            *c = Wire::new(new_node, OutgoingPort::from(output_offset + i));
+        }
+
         Ok(())
     }
 }
 
+/// Returns the direct child of the module root that contains `node`.
+///
+/// If `node` is not contained under the module root, returns `None`.
+fn module_child_containing<N: HugrNode>(h: &impl HugrView<Node = N>, node: N) -> Option<N> {
+    let mut child = node;
+    while let Some(parent) = h.get_parent(child) {
+        if parent == h.module_root() {
+            return Some(child);
+        }
+        child = parent;
+    }
+    None
+}
+
+/// Returns whether `func` has any static target outside `candidates`.
+///
+/// Functions without readable static targets are treated as used outside the
+/// candidate set, so they are preserved.
+fn has_static_use_outside_candidates<N: HugrNode>(
+    h: &impl HugrView<Node = N>,
+    func: N,
+    candidates: &HashSet<N>,
+) -> bool {
+    let Some(mut targets) = h.static_targets(func) else {
+        return true;
+    };
+    // Return true if:
+    // - any static target is outside the candidate set, or
+    // - any static target is not contained under the module root
+    targets.any(|(target, _)| {
+        module_child_containing(h, target)
+            .is_none_or(|target_owner| !candidates.contains(&target_owner))
+    })
+}
+
+/// Returns static dependencies of `func` that are also in `candidates`.
+fn candidate_static_dependencies<N: HugrNode>(
+    h: &impl HugrView<Node = N>,
+    func: N,
+    candidates: &HashSet<N>,
+) -> Vec<N> {
+    h.descendants(func)
+        .filter_map(|node| h.static_source(node))
+        .filter(|target| candidates.contains(target))
+        .collect_vec()
+}
+
+/// Removes generated modified functions that are no longer reachable.
+///
+/// A candidate is kept if it is the entrypoint's containing function, is not
+/// removable under `scope`, is used from outside the candidate set, or is a
+/// static dependency of another kept candidate.
+fn remove_unused_modified_functions<N: HugrNode>(
+    h: &mut impl HugrMut<Node = N>,
+    modified_functions: &HashSet<N>,
+    scope: &PassScope,
+) {
+    let mut candidates = modified_functions
+        .iter()
+        .copied()
+        .filter(|func| {
+            h.contains_node(*func)
+                && h.get_optype(*func).as_func_defn().is_some()
+                && scope.in_scope(h, *func) == InScope::Yes
+        })
+        .collect::<HashSet<_>>();
+
+    // Removing the function containing the entrypoint would leave an invalid HUGR.
+    if let Some(entrypoint_owner) = module_child_containing(h, h.entrypoint()) {
+        candidates.remove(&entrypoint_owner);
+    }
+
+    let mut live = candidates
+        .iter()
+        .copied()
+        .filter(|func| has_static_use_outside_candidates(h, *func, &candidates))
+        .collect::<HashSet<_>>();
+    let mut worklist = live.iter().copied().collect::<VecDeque<_>>();
+
+    while let Some(func) = worklist.pop_front() {
+        for dependency in candidate_static_dependencies(h, func, &candidates) {
+            if live.insert(dependency) {
+                worklist.push_back(dependency);
+            }
+        }
+    }
+
+    let unused = candidates.difference(&live).copied().collect_vec();
+
+    for func in unused {
+        if h.contains_node(func) {
+            h.remove_subtree(func);
+        }
+    }
+}
+
 /// Resolve modifiers in a circuit by applying them to each entry point.
+///
+/// When resolution creates modified replacements for loaded functions, the
+/// original solved function nodes are removed if they are no longer reachable
+/// from the entrypoint, from nodes whose interface is preserved by the default
+/// pass scope, or from other preserved modified functions.
+///
+/// Use [`resolve_modifier_with_entrypoints_and_scope`] to make cleanup follow a
+/// specific [`PassScope`].
 //
 // Shouldn't we use a worklist of nodes?
 // As we may want to change the order of resolving modifiers
@@ -1099,6 +1284,19 @@ impl<N: HugrNode> ModifierResolver<N> {
 pub fn resolve_modifier_with_entrypoints(
     h: &mut impl HugrMut<Node = Node>,
     entry_points: impl IntoIterator<Item = Node>,
+) -> Result<(), ModifierResolverErrors<Node>> {
+    resolve_modifier_with_entrypoints_and_scope(h, entry_points, &PassScope::default())
+}
+
+/// Resolve modifiers in a circuit by applying them to each entry point.
+///
+/// Cleanup of solved original function nodes respects `scope`: a function is
+/// only removed when it is no longer needed and [`PassScope::in_scope`] says the
+/// function may be modified freely.
+pub fn resolve_modifier_with_entrypoints_and_scope(
+    h: &mut impl HugrMut<Node = Node>,
+    entry_points: impl IntoIterator<Item = Node>,
+    scope: &PassScope,
 ) -> Result<(), ModifierResolverErrors<Node>> {
     use ModifierResolverErrors::*;
 
@@ -1181,6 +1379,10 @@ pub fn resolve_modifier_with_entrypoints(
     // were produced or left behind by the resolution passes above.
     delete_phase(h, entry_points)?;
 
+    // Remove only original functions for which this resolver generated modified
+    // replacements, and only when no remaining non-obsolete function uses them.
+    remove_unused_modified_functions(h, &resolver.modified_functions, scope);
+
     h.validate()
         .map_err(|e| ModifierResolverErrors::BuildError(e.into()))?;
 
@@ -1197,15 +1399,22 @@ mod tests {
     use hugr::{
         Hugr,
         builder::{DataflowSubContainer, HugrBuilder, ModuleBuilder},
-        ops::{CallIndirect, ExtensionOp, handle::FuncID},
+        ops::{
+            CallIndirect, ExtensionOp,
+            handle::{FuncID, NodeHandle},
+        },
         std_extensions::collections::array::ArrayOpBuilder,
+        type_row,
         types::Term,
     };
+
+    use hugr_core::Visibility;
 
     use crate::{
         TketOp,
         extension::modifier::{CONTROL_OP_ID, DAGGER_OP_ID, MODIFIER_EXTENSION},
         metadata,
+        passes::composable::Preserve,
     };
 
     use super::*;
@@ -1216,7 +1425,8 @@ mod tests {
     impl<T: Container> SetUnitary for T {
         fn set_unitary(&mut self) {
             let node = self.container_node();
-            self.hugr_mut().set_metadata::<metadata::Unitary>(node, 7);
+            self.hugr_mut()
+                .set_metadata::<metadata::UnitaryFlags>(node, 7);
         }
     }
 
@@ -1241,6 +1451,41 @@ mod tests {
         foo: impl FnOnce(&mut ModuleBuilder<Hugr>, usize) -> FuncID<true>,
         dagger: bool,
     ) {
+        let _ = resolved_modifier_test_hugr(target_num, ctrl_num, foo, dagger);
+    }
+
+    pub(crate) fn resolved_modifier_test_hugr(
+        target_num: usize,
+        ctrl_num: u64,
+        foo: impl FnOnce(&mut ModuleBuilder<Hugr>, usize) -> FuncID<true>,
+        dagger: bool,
+    ) -> Hugr {
+        let (mut h, foo_node) = modifier_test_hugr(target_num, ctrl_num, foo, dagger);
+
+        let entrypoint = h.entrypoint();
+        resolve_modifier_with_entrypoints(&mut h, [entrypoint]).unwrap();
+
+        // We check that the original function node has been removed in the resolved hugr
+        assert!(!h.contains_node(foo_node));
+
+        // We also check that there is no modifier node in the resolved hugr.
+        assert!(
+            h.nodes()
+                .all(|node| Modifier::from_optype(h.get_optype(node)).is_none())
+        );
+
+        // The resolved hugr must still be structurally valid.
+        assert_matches!(h.validate(), Ok(()));
+
+        h
+    }
+
+    pub(crate) fn modifier_test_hugr(
+        target_num: usize,
+        ctrl_num: u64,
+        foo: impl FnOnce(&mut ModuleBuilder<Hugr>, usize) -> FuncID<true>,
+        dagger: bool,
+    ) -> (Hugr, Node) {
         // --- Build the module ---
         let mut module = ModuleBuilder::new();
 
@@ -1296,6 +1541,7 @@ mod tests {
 
         // Let the caller insert the function-under-test into the module.
         let foo = foo(&mut module, target_num);
+        let foo_node = foo.node();
 
         // Build the "main" function body ---
         let _main = {
@@ -1355,44 +1601,440 @@ mod tests {
         };
 
         // Run the resolver and validate
+        let h = module.finish_hugr().unwrap();
+        assert_matches!(h.validate(), Ok(()));
+        (h, foo_node)
+    }
+
+    #[test]
+    /// Test that a LoadFunction node that is shared between a modifier and a direct call is not removed during resolution.
+    fn shared_loaded_function_is_not_removed() {
+        let mut module = ModuleBuilder::new();
+
+        let foo_sig = Signature::new_endo(vec![qb_t()]);
+        let foo = {
+            let mut func = module.define_function("foo", foo_sig.clone()).unwrap();
+            func.set_unitary();
+            let mut inputs: Vec<Wire> = func.input_wires().collect();
+            inputs[0] = func
+                .add_dataflow_op(TketOp::X, vec![inputs[0]])
+                .unwrap()
+                .out_wire(0);
+            func.finish_with_outputs(inputs).unwrap()
+        };
+        let foo_node = foo.node();
+
+        let ctrl_num = 1;
+        let controlled_sig = Signature::new_endo(vec![array_type(ctrl_num, qb_t()), qb_t()]);
+        let main_sig = Signature::new(
+            type_row![],
+            vec![array_type(ctrl_num, qb_t()), qb_t(), qb_t()],
+        );
+        let control_op: ExtensionOp = MODIFIER_EXTENSION
+            .instantiate_extension_op(
+                &CONTROL_OP_ID,
+                [
+                    Term::BoundedNat(ctrl_num),
+                    vec![qb_t().into()].into(),
+                    vec![].into(),
+                ],
+            )
+            .unwrap();
+
+        let shared_load_node = {
+            let mut func = module.define_function("main", main_sig).unwrap();
+            let loaded = func.load_func(foo.handle(), &[]).unwrap();
+            let shared_load_node = loaded.node();
+
+            let modified_fn = func
+                .add_dataflow_op(control_op, vec![loaded])
+                .unwrap()
+                .out_wire(0);
+
+            let control = func
+                .add_dataflow_op(TketOp::QAlloc, vec![])
+                .unwrap()
+                .out_wire(0);
+            let controlled_target = func
+                .add_dataflow_op(TketOp::QAlloc, vec![])
+                .unwrap()
+                .out_wire(0);
+            let direct_target = func
+                .add_dataflow_op(TketOp::QAlloc, vec![])
+                .unwrap()
+                .out_wire(0);
+            let control_arr = func.add_new_array(qb_t(), [control]).unwrap();
+
+            let [control_arr, controlled_target] = func
+                .add_dataflow_op(
+                    CallIndirect {
+                        signature: controlled_sig,
+                    },
+                    [modified_fn, control_arr, controlled_target],
+                )
+                .unwrap()
+                .outputs_arr();
+
+            let direct_target = func
+                .add_dataflow_op(CallIndirect { signature: foo_sig }, [loaded, direct_target])
+                .unwrap()
+                .out_wire(0);
+
+            func.finish_with_outputs([control_arr, controlled_target, direct_target])
+                .unwrap();
+            shared_load_node
+        };
+
         let mut h = module.finish_hugr().unwrap();
         assert_matches!(h.validate(), Ok(()));
 
         let entrypoint = h.entrypoint();
         resolve_modifier_with_entrypoints(&mut h, [entrypoint]).unwrap();
 
-        // The resolved hugr must still be structurally valid.
+        // Check that the shared load and original function are still present after resolution.
+        assert!(h.contains_node(shared_load_node));
+        assert!(h.contains_node(foo_node));
         assert_matches!(h.validate(), Ok(()));
     }
 
-    const GUPPY_EXAMPLES_DIR: &str = "../test_files/modifier_examples";
+    #[test]
+    /// Test that an unmodified function that is not used by any remaining modifier is preserved after resolution.
+    fn unused_unmodified_function_is_preserved() {
+        let mut module = ModuleBuilder::new();
 
-    fn load_guppy_example(name: &str) -> std::io::Result<Hugr> {
-        let file = Path::new(GUPPY_EXAMPLES_DIR).join(format!("{name}.hugr"));
+        // `foo` is loaded through a modifier in `main`, so resolving the modifier
+        // should create a replacement function and leave the original `foo` unused.
+        let foo_sig = Signature::new_endo(vec![qb_t()]);
+        let foo = {
+            let mut func = module.define_function("foo", foo_sig.clone()).unwrap();
+            func.set_unitary();
+            let mut inputs: Vec<Wire> = func.input_wires().collect();
+            inputs[0] = func
+                .add_dataflow_op(TketOp::X, vec![inputs[0]])
+                .unwrap()
+                .out_wire(0);
+            func.finish_with_outputs(inputs).unwrap()
+        };
+        let foo_node = foo.node();
+
+        // This function is unused before and after resolution, but it was not
+        // modified by the resolver and so must be preserved by this cleanup.
+        let unused = {
+            let func = module
+                .define_function("unused", Signature::new_endo(vec![qb_t()]))
+                .unwrap();
+            let inputs = func.input_wires();
+            func.finish_with_outputs(inputs).unwrap()
+        };
+        let unused_node = unused.node();
+
+        let ctrl_num = 1;
+        let controlled_sig = Signature::new_endo(vec![array_type(ctrl_num, qb_t()), qb_t()]);
+        let main_sig = Signature::new(type_row![], vec![array_type(ctrl_num, qb_t()), qb_t()]);
+        let control_op: ExtensionOp = MODIFIER_EXTENSION
+            .instantiate_extension_op(
+                &CONTROL_OP_ID,
+                [
+                    Term::BoundedNat(ctrl_num),
+                    vec![qb_t().into()].into(),
+                    vec![].into(),
+                ],
+            )
+            .unwrap();
+
+        {
+            let mut func = module.define_function("main", main_sig).unwrap();
+            // Build `LoadFunction(foo) -> Control -> CallIndirect`.
+            let loaded = func.load_func(foo.handle(), &[]).unwrap();
+            let modified_fn = func
+                .add_dataflow_op(control_op, vec![loaded])
+                .unwrap()
+                .out_wire(0);
+            let control = func
+                .add_dataflow_op(TketOp::QAlloc, vec![])
+                .unwrap()
+                .out_wire(0);
+            let target = func
+                .add_dataflow_op(TketOp::QAlloc, vec![])
+                .unwrap()
+                .out_wire(0);
+            let control_arr = func.add_new_array(qb_t(), [control]).unwrap();
+            let outputs = func
+                .add_dataflow_op(
+                    CallIndirect {
+                        signature: controlled_sig,
+                    },
+                    [modified_fn, control_arr, target],
+                )
+                .unwrap()
+                .outputs();
+            func.finish_with_outputs(outputs).unwrap();
+        }
+
+        let mut h = module.finish_hugr().unwrap();
+        assert_matches!(h.validate(), Ok(()));
+
+        let entrypoint = h.entrypoint();
+        resolve_modifier_with_entrypoints(&mut h, [entrypoint]).unwrap();
+
+        // Only the original function that was actually replaced is removed.
+        assert!(!h.contains_node(foo_node));
+        assert!(h.contains_node(unused_node));
+        assert_matches!(h.validate(), Ok(()));
+    }
+
+    #[test]
+    /// Test that a public function used through a modifier is preserved after resolution.
+    fn modified_public_function_is_not_removed_after_passes() {
+        let mut module = ModuleBuilder::new();
+
+        let foo_sig = Signature::new_endo(vec![qb_t()]);
+        let foo = {
+            let mut func = module
+                .define_function_vis("foo", foo_sig, Visibility::Public)
+                .unwrap();
+
+            func.set_unitary();
+            let mut inputs: Vec<Wire> = func.input_wires().collect();
+            inputs[0] = func
+                .add_dataflow_op(TketOp::X, vec![inputs[0]])
+                .unwrap()
+                .out_wire(0);
+            func.finish_with_outputs(inputs).unwrap()
+        };
+        let foo_node = foo.node();
+
+        let ctrl_num = 1;
+        let controlled_sig = Signature::new_endo(vec![array_type(ctrl_num, qb_t()), qb_t()]);
+        let main_sig = Signature::new(type_row![], vec![array_type(ctrl_num, qb_t()), qb_t()]);
+        let control_op: ExtensionOp = MODIFIER_EXTENSION
+            .instantiate_extension_op(
+                &CONTROL_OP_ID,
+                [
+                    Term::BoundedNat(ctrl_num),
+                    vec![qb_t().into()].into(),
+                    vec![].into(),
+                ],
+            )
+            .unwrap();
+
+        {
+            let mut func = module.define_function("main", main_sig).unwrap();
+            let loaded = func.load_func(foo.handle(), &[]).unwrap();
+            let modified_fn = func
+                .add_dataflow_op(control_op, vec![loaded])
+                .unwrap()
+                .out_wire(0);
+            let control = func
+                .add_dataflow_op(TketOp::QAlloc, vec![])
+                .unwrap()
+                .out_wire(0);
+            let target = func
+                .add_dataflow_op(TketOp::QAlloc, vec![])
+                .unwrap()
+                .out_wire(0);
+            let control_arr = func.add_new_array(qb_t(), [control]).unwrap();
+            let outputs = func
+                .add_dataflow_op(
+                    CallIndirect {
+                        signature: controlled_sig,
+                    },
+                    [modified_fn, control_arr, target],
+                )
+                .unwrap()
+                .outputs();
+            func.finish_with_outputs(outputs).unwrap();
+        }
+
+        let mut h = module.finish_hugr().unwrap();
+        assert_matches!(h.validate(), Ok(()));
+
+        let entrypoint = h.entrypoint();
+        resolve_modifier_with_entrypoints(&mut h, [entrypoint]).unwrap();
+
+        assert!(h.contains_node(foo_node));
+        assert_matches!(h.validate(), Ok(()));
+    }
+
+    #[test]
+    /// Test that public modified functions may be removed when the scope permits it.
+    fn modified_public_function_is_removed_when_not_preserved_by_scope() {
+        let mut module = ModuleBuilder::new();
+
+        let foo_sig = Signature::new_endo(vec![qb_t()]);
+        let foo = {
+            let mut func = module
+                .define_function_vis("foo", foo_sig, Visibility::Public)
+                .unwrap();
+            func.set_unitary();
+            let mut inputs: Vec<Wire> = func.input_wires().collect();
+            inputs[0] = func
+                .add_dataflow_op(TketOp::X, vec![inputs[0]])
+                .unwrap()
+                .out_wire(0);
+            func.finish_with_outputs(inputs).unwrap()
+        };
+        let foo_node = foo.node();
+
+        let ctrl_num = 1;
+        let controlled_sig = Signature::new_endo(vec![array_type(ctrl_num, qb_t()), qb_t()]);
+        let main_sig = Signature::new(type_row![], vec![array_type(ctrl_num, qb_t()), qb_t()]);
+        let control_op: ExtensionOp = MODIFIER_EXTENSION
+            .instantiate_extension_op(
+                &CONTROL_OP_ID,
+                [
+                    Term::BoundedNat(ctrl_num),
+                    vec![qb_t().into()].into(),
+                    vec![].into(),
+                ],
+            )
+            .unwrap();
+
+        let main_node = {
+            let mut func = module.define_function("main", main_sig).unwrap();
+            let loaded = func.load_func(foo.handle(), &[]).unwrap();
+            let modified_fn = func
+                .add_dataflow_op(control_op, vec![loaded])
+                .unwrap()
+                .out_wire(0);
+            let control = func
+                .add_dataflow_op(TketOp::QAlloc, vec![])
+                .unwrap()
+                .out_wire(0);
+            let target = func
+                .add_dataflow_op(TketOp::QAlloc, vec![])
+                .unwrap()
+                .out_wire(0);
+            let control_arr = func.add_new_array(qb_t(), [control]).unwrap();
+            let outputs = func
+                .add_dataflow_op(
+                    CallIndirect {
+                        signature: controlled_sig,
+                    },
+                    [modified_fn, control_arr, target],
+                )
+                .unwrap()
+                .outputs();
+            func.finish_with_outputs(outputs).unwrap().node()
+        };
+
+        let mut h = module.finish_hugr().unwrap();
+        h.set_entrypoint(main_node);
+        assert_matches!(h.validate(), Ok(()));
+
+        let scope = PassScope::Global(Preserve::Entrypoint);
+        let root = scope.root(&h).unwrap();
+        resolve_modifier_with_entrypoints_and_scope(&mut h, [root], &scope).unwrap();
+
+        assert!(!h.contains_node(foo_node));
+        assert_matches!(h.validate(), Ok(()));
+    }
+
+    #[test]
+    /// Test that a still used function is not removed
+    fn modified_dependency_is_preserved_when_original_caller_is_live() {
+        let mut module = ModuleBuilder::new();
+
+        // `foo` is a dependency of `bar`. Resolving the modified call to `bar`
+        // also creates a modified copy of `foo` for the replacement `bar`.
+        let foo_sig = Signature::new_endo(vec![qb_t()]);
+        let foo = {
+            let mut func = module.define_function("foo", foo_sig.clone()).unwrap();
+            func.set_unitary();
+            let mut inputs: Vec<Wire> = func.input_wires().collect();
+            inputs[0] = func
+                .add_dataflow_op(TketOp::X, vec![inputs[0]])
+                .unwrap()
+                .out_wire(0);
+            func.finish_with_outputs(inputs).unwrap()
+        };
+        let foo_node = foo.node();
+
+        // `bar` is used both through a modifier and by a plain direct call in
+        // `main`, so the original `bar` must remain live after resolution.
+        let bar = {
+            let mut func = module.define_function("bar", foo_sig.clone()).unwrap();
+            func.set_unitary();
+            let call = func.call(foo.handle(), &[], func.input_wires()).unwrap();
+            func.finish_with_outputs(call.outputs()).unwrap()
+        };
+        let bar_node = bar.node();
+
+        let ctrl_num = 1;
+        let controlled_sig = Signature::new_endo(vec![array_type(ctrl_num, qb_t()), qb_t()]);
+        let main_sig = Signature::new(
+            type_row![],
+            vec![array_type(ctrl_num, qb_t()), qb_t(), qb_t()],
+        );
+        let control_op: ExtensionOp = MODIFIER_EXTENSION
+            .instantiate_extension_op(
+                &CONTROL_OP_ID,
+                [
+                    Term::BoundedNat(ctrl_num),
+                    vec![qb_t().into()].into(),
+                    vec![].into(),
+                ],
+            )
+            .unwrap();
+
+        {
+            let mut func = module.define_function("main", main_sig).unwrap();
+            // One branch uses a controlled indirect call to `bar`; the other
+            // branch calls the original `bar` directly.
+            let loaded = func.load_func(bar.handle(), &[]).unwrap();
+            let modified_fn = func
+                .add_dataflow_op(control_op, vec![loaded])
+                .unwrap()
+                .out_wire(0);
+
+            let control = func
+                .add_dataflow_op(TketOp::QAlloc, vec![])
+                .unwrap()
+                .out_wire(0);
+            let controlled_target = func
+                .add_dataflow_op(TketOp::QAlloc, vec![])
+                .unwrap()
+                .out_wire(0);
+            let direct_target = func
+                .add_dataflow_op(TketOp::QAlloc, vec![])
+                .unwrap()
+                .out_wire(0);
+            let control_arr = func.add_new_array(qb_t(), [control]).unwrap();
+
+            let [control_arr, controlled_target] = func
+                .add_dataflow_op(
+                    CallIndirect {
+                        signature: controlled_sig,
+                    },
+                    [modified_fn, control_arr, controlled_target],
+                )
+                .unwrap()
+                .outputs_arr();
+            let direct_target = func
+                .call(bar.handle(), &[], [direct_target])
+                .unwrap()
+                .out_wire(0);
+
+            func.finish_with_outputs([control_arr, controlled_target, direct_target])
+                .unwrap();
+        }
+
+        let mut h = module.finish_hugr().unwrap();
+        assert_matches!(h.validate(), Ok(()));
+
+        let entrypoint = h.entrypoint();
+        resolve_modifier_with_entrypoints(&mut h, [entrypoint]).unwrap();
+
+        // Keeping original `bar` also requires keeping its original dependency `foo`.
+        assert!(h.contains_node(bar_node));
+        assert!(h.contains_node(foo_node));
+        assert_matches!(h.validate(), Ok(()));
+    }
+
+    fn load_guppy_example(file: impl AsRef<Path>) -> std::io::Result<Hugr> {
         let reader = fs::File::open(file)?;
         let reader = BufReader::new(reader);
         Ok(Hugr::load(reader, None).unwrap())
-    }
-
-    fn load_guppy_examples() -> std::io::Result<Vec<(String, Hugr)>> {
-        let mut files = fs::read_dir(GUPPY_EXAMPLES_DIR)?
-            .filter_map(|entry| {
-                let path = entry.ok()?.path();
-                path.extension()
-                    .is_some_and(|ext| ext == "hugr")
-                    .then_some(path)
-            })
-            .collect::<Vec<_>>();
-        files.sort_unstable();
-
-        files
-            .into_iter()
-            .map(|file| {
-                let name = file.file_stem().unwrap().to_string_lossy().into_owned();
-                let h = load_guppy_example(&name)?;
-                Ok((name, h))
-            })
-            .collect()
     }
 
     /// Resolve modifiers in `h`
@@ -1405,19 +2047,56 @@ mod tests {
         assert_matches!(h.validate(), Ok(()));
     }
 
+    /// Run the pass on hugrs generated by guppy and modifier examples.
     #[rstest::rstest]
-    #[case::call("nested_multiple_ctrl1")]
-    // #[case::call("dagger_on_call")]
-    #[case::call("all")]
-    fn test_saved_hugr(#[case] name: &str) {
-        if name == "all" {
-            for (_, mut h) in load_guppy_examples().unwrap() {
-                test_resolve(&mut h);
-            }
-            return;
-        } else {
-            let mut h = load_guppy_example(name).unwrap();
-            test_resolve(&mut h);
-        }
+    #[case::multiple_functions_in_ctrl_dagger(
+        "../test_files/modifier_examples/multiple_functions_in_ctrl_dagger.hugr"
+    )]
+    #[case::guppy_modifiers("../test_files/guppy_examples/modifiers.hugr")]
+    #[case::assign_in_dagger("../test_files/modifier_examples/assign_in_dagger.hugr")]
+    #[case::classical_array_op("../test_files/modifier_examples/classical_array_op.hugr")]
+    #[case::classical_function1("../test_files/modifier_examples/classical_function1.hugr")]
+    #[case::classical_function2("../test_files/modifier_examples/classical_function2.hugr")]
+    #[case::classical_function3("../test_files/modifier_examples/classical_function3.hugr")]
+    #[case::ctrl_on_cfg("../test_files/modifier_examples/ctrl_on_cfg.hugr")]
+    #[case::multiple_gates2_in_ctrl("../test_files/modifier_examples/multiple_gates2_in_ctrl.hugr")]
+    #[case::subscript_in_ctrl("../test_files/modifier_examples/subscript_in_ctrl.hugr")]
+    #[case::subscript_in_dagger("../test_files/modifier_examples/subscript_in_dagger.hugr")]
+    #[case::subscript_as_controller("../test_files/modifier_examples/subscript_as_controller.hugr")]
+    // TODO(perf): Investigate why this test is so slow (18s on my machine).
+    // <https://github.com/Quantinuum/tket2/issues/1586>
+    #[ignore = "slow regression test"]
+    #[case::complex_modifier_stress("../test_files/modifier_examples/complex_modifier_stress.hugr")]
+    #[case::ctrl_array_controller("../test_files/modifier_examples/ctrl_array_controller.hugr")]
+    #[case::call1_in_ctrl("../test_files/modifier_examples/call1_in_ctrl.hugr")]
+    #[case::call2_in_ctrl("../test_files/modifier_examples/call2_in_ctrl.hugr")]
+    #[case::multiple_gates1_in_ctrl("../test_files/modifier_examples/multiple_gates1_in_ctrl.hugr")]
+    #[case::gate_in_ctrl("../test_files/modifier_examples/gate_in_ctrl.hugr")]
+    #[case::call_in_dagger("../test_files/modifier_examples/call_in_dagger.hugr")]
+    #[case::multiple_functions_in_dagger(
+        "../test_files/modifier_examples/multiple_functions_in_dagger.hugr"
+    )]
+    #[case::multiple_gates1_in_dagger(
+        "../test_files/modifier_examples/multiple_gates1_in_dagger.hugr"
+    )]
+    #[case::multiple_gates2_in_dagger(
+        "../test_files/modifier_examples/multiple_gates2_in_dagger.hugr"
+    )]
+    #[case::multiple_gates3_in_dagger(
+        "../test_files/modifier_examples/multiple_gates3_in_dagger.hugr"
+    )]
+    #[case::double_modifier("../test_files/modifier_examples/double_modifier.hugr")]
+    #[case::modify_array("../test_files/modifier_examples/modify_array.hugr")]
+    #[case::multiple_dagger("../test_files/modifier_examples/multiple_dagger.hugr")]
+    #[case::nested_ctrl_dagger1("../test_files/modifier_examples/nested_ctrl_dagger1.hugr")]
+    #[case::nested_multiple_ctrl1("../test_files/modifier_examples/nested_multiple_ctrl1.hugr")]
+    #[case::swap_in_dagger("../test_files/modifier_examples/swap_in_dagger.hugr")]
+    #[case::subscript_in_dagger_ctrl(
+        "../test_files/modifier_examples/subscript_in_dagger_ctrl.hugr"
+    )]
+    #[cfg_attr(miri, ignore)] // Opening files is not supported in (isolated) miri
+    fn test_examples(#[case] example: &str) {
+        let mut h = load_guppy_example(example).unwrap();
+        test_resolve(&mut h);
     }
 }

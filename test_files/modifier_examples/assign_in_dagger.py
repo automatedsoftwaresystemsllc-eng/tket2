@@ -1,10 +1,10 @@
 # /// script
 # requires-python = ">=3.13"
 # dependencies = [
-#     "guppylang @ git+https://github.com/Quantinuum/guppylang.git@na/allowing-assigment-in-dagger#subdirectory=guppylang",
+#     "guppylang ==0.21.15",
 # ]
 # ///
-"""A simple controlled gate using modifiers"""
+"""Testing assignment in dagger context"""
 
 from pathlib import Path
 from sys import argv
