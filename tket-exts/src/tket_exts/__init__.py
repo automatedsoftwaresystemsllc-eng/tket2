@@ -24,7 +24,7 @@ from tket_exts import tket
 
 # This is updated by our release-please workflow, triggered by this
 # annotation: x-release-please-version
-__version__ = "0.12.3"
+__version__ = "0.2.7"
 
 __all__ = [
     "debug",
