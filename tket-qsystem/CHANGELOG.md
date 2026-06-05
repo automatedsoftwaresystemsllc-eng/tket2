@@ -1,6 +1,12 @@
 # Changelog
 
 
+## [0.26.0](https://github.com/Quantinuum/tket2/compare/tket-qsystem-v0.25.0...tket-qsystem-v0.26.0) - 2026-06-05
+
+### New Features
+
+- [**breaking**] Add `measurement` extension and change `tket.quantum` / `tket.qsystem` extension measurement ops return type ([#1558](https://github.com/Quantinuum/tket2/pull/1558))
+
 ## [0.25.0](https://github.com/Quantinuum/tket2/compare/tket-qsystem-v0.24.0...tket-qsystem-v0.25.0) - 2026-05-28
 
 ### Bug Fixes

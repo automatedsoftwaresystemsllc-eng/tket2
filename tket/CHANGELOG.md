@@ -1,6 +1,13 @@
 # Changelog
 
 
+## [0.20.0](https://github.com/Quantinuum/tket2/compare/tket-v0.19.0...tket-v0.20.0) - 2026-06-05
+
+### New Features
+
+- [**breaking**] Raise an error when `power` modifier is present ([#1644](https://github.com/Quantinuum/tket2/pull/1644))
+- [**breaking**] Add `measurement` extension and change `tket.quantum` / `tket.qsystem` extension measurement ops return type ([#1558](https://github.com/Quantinuum/tket2/pull/1558))
+
 ## [0.19.0](https://github.com/Quantinuum/tket2/compare/tket-v0.18.0...tket-v0.19.0) - 2026-05-28
 
 ### Bug Fixes
